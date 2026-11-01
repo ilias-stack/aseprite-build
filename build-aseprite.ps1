@@ -163,8 +163,22 @@ function Import-VsDevEnvironment([string]$VsPath) {
     $devCmd = Join-Path $VsPath 'Common7\Tools\VsDevCmd.bat'
     if (-not (Test-Path $devCmd)) { Fail "VsDevCmd.bat not found at $devCmd" }
     Write-Info "Running: `"$devCmd`" -arch=x64 -host_arch=x64"
-    $output = & cmd.exe /s /c "`"`"$devCmd`" -arch=x64 -host_arch=x64 -no_logo && set`""
-    if ($LASTEXITCODE -ne 0) { Fail 'VsDevCmd.bat failed to initialise the x64 developer environment.' }
+    # Go through a temporary .cmd file: PowerShell 5.1 mangles nested quotes passed to cmd.exe /c,
+    # which breaks paths with spaces such as "C:\Program Files\...".
+    $wrapper = Join-Path $env:TEMP ("vsdevenv-" + [guid]::NewGuid().ToString('N') + '.cmd')
+    Set-Content -Path $wrapper -Encoding ascii -Value @(
+        '@echo off',
+        "call `"$devCmd`" -arch=x64 -host_arch=x64 -no_logo",
+        'if errorlevel 1 exit /b 1',
+        'set'
+    )
+    try {
+        $output = & cmd.exe /d /c $wrapper
+        $code = $LASTEXITCODE
+    } finally {
+        Remove-Item $wrapper -Force -ErrorAction SilentlyContinue
+    }
+    if ($code -ne 0) { Fail 'VsDevCmd.bat failed to initialise the x64 developer environment.' }
     foreach ($line in $output) {
         if ($line -match '^([^=]+)=(.*)$') {
             [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
