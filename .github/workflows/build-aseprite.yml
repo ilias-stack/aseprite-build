@@ -1,0 +1,46 @@
+name: Build Aseprite
+
+on:
+  workflow_dispatch:
+    inputs:
+      aseprite_ref:
+        description: 'Aseprite version: a release tag like v1.3.18.6, or main for the latest development code'
+        required: true
+        default: 'v1.3.18.6'
+
+jobs:
+  build:
+    # windows-2022 ships VS 2022 + Windows SDK 10.0.26100 + CMake + Ninja.
+    # (windows-latest now has VS 2026, which the script deliberately ignores.)
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Get the build script
+        uses: actions/checkout@v4
+
+      - name: Build Aseprite
+        shell: powershell
+        env:
+          ASEPRITE_REF: ${{ inputs.aseprite_ref }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build-aseprite.ps1 -SkipPrereqs -Ref $env:ASEPRITE_REF
+
+      - name: Upload aseprite.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: aseprite-${{ inputs.aseprite_ref }}-windows-x64
+          path: |
+            C:/aseprite/build/bin/
+            !C:/aseprite/build/bin/**/*.pdb
+            !C:/aseprite/build/bin/**/*.ilk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: C:/deps/aseprite-build-*.log
+          if-no-files-found: ignore
+          retention-days: 7
