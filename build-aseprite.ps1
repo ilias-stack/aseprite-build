@@ -199,6 +199,20 @@ function Get-CMakeCxxCompiler([string]$Dir) {
     return [pscustomobject]@{ Id = $id; Path = $path }
 }
 
+# Given `dumpbin /dependents` output, returns the DLLs a clean Windows PC would not have.
+function Get-NonSystemDlls([string[]]$DumpbinLines, [string]$BinDir) {
+    $vcRuntime = '^(vcruntime|msvcp|concrt|vccorlib|vcomp)\d'
+    foreach ($line in $DumpbinLines) {
+        if ($line -notmatch '^\s+([\w.\-]+\.dll)\s*$') { continue }
+        $dll = $Matches[1]
+        if ($dll -match '^(api|ext)-ms-')                    { continue }  # Windows API sets
+        if (Test-Path (Join-Path $BinDir $dll))              { continue }  # shipped next to the exe
+        if ($dll -match $vcRuntime)                          { $dll; continue }  # not on every PC
+        if (Test-Path (Join-Path "$env:SystemRoot\System32" $dll)) { continue }
+        $dll
+    }
+}
+
 function Resolve-Tool([string]$Name, [string[]]$Preferred) {
     foreach ($p in $Preferred) { if ($p -and (Test-Path $p)) { return (Resolve-Path $p).Path } }
     $cmd = Get-Command $Name -ErrorAction SilentlyContinue
@@ -450,6 +464,11 @@ try {
         '-DCMAKE_CXX_COMPILER=cl',
         "-DCMAKE_MAKE_PROGRAM=$NinjaExe",
         '-DCMAKE_POLICY_VERSION_MINIMUM=3.5', # lets CMake 4.x accept older third-party CMakeLists
+        # libarchive would otherwise link any OpenSSL/mbedTLS/Nettle it finds on the machine
+        # (GitHub runners have OpenSSL), making aseprite.exe need libcrypto-3-x64.dll.
+        '-DENABLE_OPENSSL=OFF',
+        '-DENABLE_MBEDTLS=OFF',
+        '-DENABLE_NETTLE=OFF',
         '-G', 'Ninja',
         '..'
     )
@@ -470,10 +489,24 @@ try {
 
 # ----------------------------------------------------------------------------- 5. result
 
-Write-Step 'Done'
-
 $exe = Join-Path $BuildDir 'bin\aseprite.exe'
 if (-not (Test-Path $exe)) { Fail "Build reported success but $exe does not exist." }
+
+Write-Step 'Checking that aseprite.exe only needs DLLs every Windows PC has'
+
+$dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+if (-not $dumpbin) { Fail 'dumpbin.exe not found in the developer environment.' }
+$depLines = & $dumpbin /nologo /dependents $exe
+if ($LASTEXITCODE -ne 0) { Fail "dumpbin could not read $exe (exit code $LASTEXITCODE)." }
+$depLines | Where-Object { $_ -match '^\s+[\w.\-]+\.dll\s*$' } | ForEach-Object { Write-Info $_.Trim() }
+$bad = @(Get-NonSystemDlls -DumpbinLines $depLines -BinDir (Split-Path $exe -Parent))
+if ($bad.Count) {
+    Fail ("aseprite.exe depends on DLLs that are not part of Windows and would be missing on other PCs: " +
+          ($bad -join ', ') + '. Re-run with -Clean; if it persists, a library was picked up from this machine.')
+}
+Write-Ok 'All DLL dependencies are standard Windows system DLLs.'
+
+Write-Step 'Done'
 $sizeMB = [math]::Round((Get-Item $exe).Length / 1MB, 1)
 Write-Host ''
 Write-Host "  Aseprite was built successfully!" -ForegroundColor Green
