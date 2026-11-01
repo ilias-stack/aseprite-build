@@ -187,6 +187,18 @@ function Import-VsDevEnvironment([string]$VsPath) {
     if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') { Fail "Developer environment target arch is '$env:VSCMD_ARG_TGT_ARCH', expected x64." }
 }
 
+# Reads the compiler CMake actually detected (CMakeFiles\<version>\CMakeCXXCompiler.cmake).
+# CMakeCache.txt is not enough: with -DCMAKE_CXX_COMPILER=cl it only stores the bare name "cl".
+function Get-CMakeCxxCompiler([string]$Dir) {
+    $file = Get-ChildItem -Path (Join-Path $Dir 'CMakeFiles\*\CMakeCXXCompiler.cmake') -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $file) { return $null }
+    $text = Get-Content $file.FullName -Raw
+    $id   = if ($text -match 'set\(CMAKE_CXX_COMPILER_ID "([^"]*)"\)') { $Matches[1] } else { '' }
+    $path = if ($text -match 'set\(CMAKE_CXX_COMPILER "([^"]*)"\)')    { $Matches[1] } else { '' }
+    return [pscustomobject]@{ Id = $id; Path = $path }
+}
+
 function Resolve-Tool([string]$Name, [string[]]$Preferred) {
     foreach ($p in $Preferred) { if ($p -and (Test-Path $p)) { return (Resolve-Path $p).Path } }
     $cmd = Get-Command $Name -ErrorAction SilentlyContinue
@@ -418,7 +430,8 @@ if ($Clean -and (Test-Path $BuildDir)) {
 $cache = Join-Path $BuildDir 'CMakeCache.txt'
 if (Test-Path $cache) {
     $c = Get-Content $cache -Raw
-    if ($c -notmatch 'CMAKE_GENERATOR:INTERNAL=Ninja' -or $c -match '(?i)CMAKE_CXX_COMPILER:\w+=.*(g\+\+|c\+\+|gcc|clang)') {
+    $old = Get-CMakeCxxCompiler $BuildDir
+    if ($c -notmatch 'CMAKE_GENERATOR:INTERNAL=Ninja' -or ($old -and $old.Id -ne 'MSVC')) {
         Fail "Existing $cache was made with a different generator/compiler. Re-run with -Clean."
     }
     Write-Info 'Reusing existing build directory (incremental build).'
@@ -443,9 +456,10 @@ try {
     Write-Info ("cmake " + ($cmakeArgs -join ' '))
     Invoke-Native 'CMake configuration' { & $CMakeExe @cmakeArgs }
 
-    $c = Get-Content $cache -Raw
-    if ($c -notmatch '(?i)CMAKE_CXX_COMPILER:\w+=.*\\cl\.exe') { Fail 'CMake did not select MSVC cl.exe as the C++ compiler. Re-run with -Clean.' }
-    Write-Ok 'Configured with MSVC + Ninja.'
+    $cxx = Get-CMakeCxxCompiler $BuildDir
+    if (-not $cxx)            { Fail "Could not find CMakeCXXCompiler.cmake under $BuildDir\CMakeFiles." }
+    if ($cxx.Id -ne 'MSVC')   { Fail "CMake selected '$($cxx.Id)' ($($cxx.Path)) instead of MSVC. Re-run with -Clean." }
+    Write-Ok "Configured with MSVC + Ninja. C++ compiler: $($cxx.Path)"
 
     Write-Step 'Compiling Aseprite with Ninja (typically 10-30 minutes)'
     $sw = [Diagnostics.Stopwatch]::StartNew()
